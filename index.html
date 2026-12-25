@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#111827">
+  <title>Leitor de código — Pré-contagem</title>
+  <style>
+    :root { color-scheme: dark; font-family: Arial, Helvetica, sans-serif; }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; min-height: 100%; background: #090d14; color: #fff; }
+    body { min-height: 100vh; display: flex; flex-direction: column; }
+    header { padding: max(16px, env(safe-area-inset-top)) 18px 12px; display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+    header strong { font-size: 17px; }
+    header span { color: #aab4c3; font-size: 12px; }
+    main { flex: 1; display: flex; flex-direction: column; padding: 0 14px 18px; gap: 12px; }
+    .camera { position: relative; flex: 1; min-height: 55vh; max-height: 78vh; overflow: hidden; border-radius: 16px; background: #000; border: 1px solid #293344; }
+    video { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .guide { position: absolute; left: 6%; right: 6%; top: 50%; height: 30%; transform: translateY(-50%); border: 2px solid rgba(255,255,255,.88); border-radius: 12px; box-shadow: 0 0 0 999px rgba(0,0,0,.22); pointer-events: none; }
+    .guide::after { content: ''; position: absolute; left: 0; right: 0; top: 50%; height: 2px; background: #22c55e; box-shadow: 0 0 10px #22c55e; animation: scanline 1.7s ease-in-out infinite alternate; }
+    @keyframes scanline { from { transform: translateY(-38px); } to { transform: translateY(38px); } }
+    .status { min-height: 42px; display: flex; align-items: center; justify-content: center; text-align: center; padding: 9px 12px; color: #e5e7eb; background: #151d2a; border: 1px solid #293344; border-radius: 10px; font-size: 14px; line-height: 1.35; }
+    .controls { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 9px; }
+    button { min-height: 48px; border: 1px solid #3a4659; border-radius: 11px; background: #202b3b; color: #fff; font-size: 14px; font-weight: 600; padding: 10px; }
+    button:active { transform: scale(.98); }
+    button.primary { background: #176b3a; border-color: #27834d; }
+    button:disabled { opacity: .45; }
+    .help { color: #9aa8ba; text-align: center; font-size: 12px; line-height: 1.4; margin: 0 4px; }
+    #canvas { display: none; }
+    @media (max-height: 620px) { .camera { min-height: 48vh; max-height: 62vh; } header { padding-top: 10px; } }
+  </style>
+  <script src="https://cdn.jsdelivr.net/npm/zxing-wasm@3.1.9/dist/iife/reader/index.js"></script>
+</head>
+<body>
+  <header>
+    <strong>Leitor de código de barras</strong>
+    <span>Pré-contagem</span>
+  </header>
+  <main>
+    <div class="camera">
+      <video id="video" autoplay muted playsinline></video>
+      <div class="guide" aria-hidden="true"></div>
+    </div>
+    <div id="status" class="status" role="status" aria-live="polite">Preparando a câmera e o leitor...</div>
+    <div class="controls">
+      <button id="torch" type="button" hidden>Lanterna</button>
+      <button id="switch" type="button">Trocar câmera</button>
+      <button id="close" type="button">Fechar</button>
+    </div>
+    <p class="help">Aproxime o código dentro da área marcada. A leitura é automática: não precisa tirar foto nem tocar em outro botão.</p>
+  </main>
+  <canvas id="canvas"></canvas>
+
+<script>
+(() => {
+  'use strict';
+
+  const $ = id => document.getElementById(id);
+  const video = $('video');
+  const canvas = $('canvas');
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  const statusEl = $('status');
+  const params = new URLSearchParams(location.search);
+  const parentOrigin = params.get('parentOrigin') || '';
+  const nonce = params.get('nonce') || '';
+
+  let stream = null;
+  let cameraMode = 'environment';
+  let torchOn = false;
+  let running = false;
+  let decoding = false;
+  let lastDecodeAt = 0;
+  let decoderReady = false;
+  let sent = false;
+
+  const readerOptions = {
+    formats: ['AllLinear'],
+    maxNumberOfSymbols: 1,
+    tryHarder: false
+  };
+
+  function status(text) { statusEl.textContent = text; }
+
+  async function prepararLeitor() {
+    if (decoderReady) return;
+    if (!window.ZXingWASM || typeof ZXingWASM.readBarcodes !== 'function') {
+      throw new Error('Não foi possível carregar o motor ZXing-C++. Verifique a conexão com a internet e recarregue o leitor.');
+    }
+    status('Preparando o motor de leitura ZXing-C++...');
+    if (typeof ZXingWASM.prepareZXingModule === 'function') {
+      await ZXingWASM.prepareZXingModule({ fireImmediately: true });
+    }
+    decoderReady = true;
+  }
+
+  async function abrirCamera() {
+    pararCamera();
+    status('Solicitando acesso à câmera...');
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      throw new Error('Este navegador não liberou acesso à câmera. Abra esta página por HTTPS em um navegador atualizado.');
+    }
+
+    const constraints = {
+      audio: false,
+      video: {
+        facingMode: { ideal: cameraMode },
+        width: { ideal: 1280 },
+        height: { ideal: 720 }
+      }
+    };
+    stream = await navigator.mediaDevices.getUserMedia(constraints);
+    video.srcObject = stream;
+    await video.play();
+
+    torchOn = false;
+    atualizarLanterna();
+    const track = stream.getVideoTracks()[0];
+    try {
+      const caps = track.getCapabilities ? track.getCapabilities() : {};
+      if (caps.focusMode && caps.focusMode.includes('continuous')) {
+        await track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] });
+      }
+    } catch (_) { /* Foco contínuo depende do hardware da câmera. */ }
+
+    running = true;
+    status('Câmera ativa. Aponte para o código de barras...');
+    requestAnimationFrame(lerQuadros);
+  }
+
+  function pararCamera() {
+    running = false;
+    if (stream) {
+      stream.getTracks().forEach(track => track.stop());
+      stream = null;
+    }
+    video.srcObject = null;
+    torchOn = false;
+    $('torch').hidden = true;
+  }
+
+  function atualizarLanterna() {
+    const button = $('torch');
+    const track = stream && stream.getVideoTracks()[0];
+    let hasTorch = false;
+    try {
+      const caps = track && track.getCapabilities ? track.getCapabilities() : {};
+      hasTorch = !!caps.torch;
+    } catch (_) {}
+    button.hidden = !hasTorch;
+    button.textContent = torchOn ? 'Desligar lanterna' : 'Lanterna';
+  }
+
+  async function alternarLanterna() {
+    const track = stream && stream.getVideoTracks()[0];
+    if (!track) return;
+    try {
+      torchOn = !torchOn;
+      await track.applyConstraints({ advanced: [{ torch: torchOn }] });
+      atualizarLanterna();
+    } catch (err) {
+      torchOn = false;
+      atualizarLanterna();
+      status('A lanterna não está disponível nesta câmera.');
+    }
+  }
+
+  async function lerQuadros(timestamp) {
+    if (!running) return;
+    requestAnimationFrame(lerQuadros);
+    if (decoding || !decoderReady || video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA || timestamp - lastDecodeAt < 115) return;
+
+    decoding = true;
+    lastDecodeAt = timestamp;
+    try {
+      const sourceWidth = video.videoWidth;
+      const sourceHeight = video.videoHeight;
+      if (!sourceWidth || !sourceHeight) return;
+
+      const targetWidth = Math.min(sourceWidth, 1100);
+      const targetHeight = Math.max(1, Math.round(sourceHeight * targetWidth / sourceWidth));
+      if (canvas.width !== targetWidth || canvas.height !== targetHeight) {
+        canvas.width = targetWidth;
+        canvas.height = targetHeight;
+      }
+      ctx.drawImage(video, 0, 0, targetWidth, targetHeight);
+      const imageData = ctx.getImageData(0, 0, targetWidth, targetHeight);
+      const results = await ZXingWASM.readBarcodes(imageData, readerOptions);
+      if (results && results.length && results[0].text) {
+        enviarCodigo(String(results[0].text).trim(), results[0].format || '');
+      }
+    } catch (err) {
+      if (err && /wasm|fetch|network|load/i.test(String(err.message || err))) {
+        status('Falha ao carregar o leitor. Verifique a internet e tente novamente.');
+      }
+    } finally {
+      decoding = false;
+    }
+  }
+
+  function enviarCodigo(code, format) {
+    if (sent || !code) return;
+    sent = true;
+    running = false;
+    status('Código reconhecido: ' + code + '. Enviando para a pré-contagem...');
+
+    const validParent = (() => {
+      try { return new URL(parentOrigin).protocol === 'https:'; }
+      catch (_) { return false; }
+    })();
+
+    if (!window.opener || !validParent || !nonce) {
+      sent = false;
+      status('Código lido: ' + code + '. Não foi possível localizar a tela que abriu o leitor. Feche e abra pelo botão da pré-contagem.');
+      pararCamera();
+      return;
+    }
+
+    try {
+      window.opener.postMessage({
+        type: 'PRECONTAGEM_BARCODE',
+        code,
+        format,
+        nonce
+      }, parentOrigin);
+      pararCamera();
+      setTimeout(() => window.close(), 250);
+    } catch (err) {
+      sent = false;
+      pararCamera();
+      status('O código foi lido, mas não retornou ao formulário. Feche esta janela e tente novamente.');
+    }
+  }
+
+  $('torch').addEventListener('click', alternarLanterna);
+  $('switch').addEventListener('click', async () => {
+    cameraMode = cameraMode === 'environment' ? 'user' : 'environment';
+    try { await abrirCamera(); }
+    catch (err) { status(err.message || 'Não foi possível trocar a câmera.'); }
+  });
+  $('close').addEventListener('click', () => {
+    pararCamera();
+    window.close();
+  });
+
+  async function iniciar() {
+    try {
+      await abrirCamera();
+      await prepararLeitor();
+      status('Leitor pronto. Aponte o código para a área marcada...');
+    } catch (err) {
+      pararCamera();
+      status(err.message || 'Não foi possível iniciar o leitor.');
+    }
+  }
+
+  window.addEventListener('pagehide', pararCamera);
+  iniciar();
+})();
+</script>
+</body>
+</html>
